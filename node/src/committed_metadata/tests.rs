@@ -134,23 +134,29 @@ fn test_timevec_roundtrip_multiple() {
     assert_eq!(original, decoded);
 }
 
-// A peer-supplied length prefix with no elements behind it. Before the
-// preallocation cap, Vec::with_capacity on this length overflowed capacity
-// and panicked; now the loop runs out of input and returns an error.
-const HUGE_LEN: u64 = 0xdddd_dddd_dddd_dddd;
-
-#[test]
-fn test_timevec_decode_huge_length_prefix_errors_instead_of_panicking() {
-    let bytes = serialize(&HUGE_LEN);
-    let result: Result<TimeVec, _> = deserialize(&bytes);
-    assert!(result.is_err());
+// A peer-supplied length prefix with no elements behind it must be refused
+// as invalid data before any allocation, not run into end-of-input.
+fn assert_invalid_data<T: std::fmt::Debug>(result: Result<T, bitcoin::consensus::encode::Error>) {
+    match result {
+        Err(bitcoin::consensus::encode::Error::Io(e)) => {
+            assert_eq!(e.kind(), bitcoin::io::ErrorKind::InvalidData)
+        }
+        other => panic!("expected InvalidData, got {other:?}"),
+    }
 }
 
 #[test]
-fn test_txidvec_decode_huge_length_prefix_errors_instead_of_panicking() {
-    let bytes = serialize(&HUGE_LEN);
-    let result: Result<TxIdVec, _> = deserialize(&bytes);
-    assert!(result.is_err());
+fn test_timevec_decode_rejects_oversized_length_prefix() {
+    for len in [MAX_VEC_SIZE as u64 / 4 + 1, 0xdddd_dddd_dddd_dddd] {
+        assert_invalid_data(deserialize::<TimeVec>(&serialize(&len)));
+    }
+}
+
+#[test]
+fn test_txidvec_decode_rejects_oversized_length_prefix() {
+    for len in [MAX_VEC_SIZE as u64 / 32 + 1, 0xdddd_dddd_dddd_dddd] {
+        assert_invalid_data(deserialize::<TxIdVec>(&serialize(&len)));
+    }
 }
 
 #[test]

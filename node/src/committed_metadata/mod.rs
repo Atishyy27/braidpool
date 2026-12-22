@@ -25,6 +25,26 @@ pub const MAX_PAYOUT_ADDRESS_LEN: usize = 90;
 /// port adds eight more.
 pub const MAX_MINER_IP_LEN: usize = 53;
 
+/// Decodes a u64 length-prefixed vec, refusing a length whose elements would
+/// exceed `MAX_VEC_SIZE` bytes before anything is allocated.
+fn decode_len_prefixed_vec<T, R: Read + ?Sized>(
+    r: &mut R,
+    mut decode_elem: impl FnMut(&mut R) -> Result<T, Error>,
+) -> Result<Vec<T>, Error> {
+    let len = u64::consensus_decode(r)?;
+    if len > (MAX_VEC_SIZE / core::mem::size_of::<T>()) as u64 {
+        return Err(Error::from(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vec length is larger than the maximum vec size",
+        )));
+    }
+    let mut vec = Vec::with_capacity(len as usize);
+    for _ in 0..len {
+        vec.push(decode_elem(r)?);
+    }
+    Ok(vec)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TimeVec(pub Vec<Time>);
 
@@ -41,23 +61,16 @@ impl Encodable for TimeVec {
 
 impl Decodable for TimeVec {
     fn consensus_decode<R: Read + ?Sized>(r: &mut R) -> Result<Self, Error> {
-        let len = u64::consensus_decode(r)?;
-        // `len` comes from the peer. Cap the preallocation the same way
-        // rust-bitcoin's Vec<T> decoder does and let the loop fail on
-        // end-of-input, rather than trusting the prefix up front.
-        let max_capacity = MAX_VEC_SIZE / 4 / core::mem::size_of::<Time>();
-        let mut vec = Vec::with_capacity(core::cmp::min(len as usize, max_capacity));
-        for _ in 0..len {
+        decode_len_prefixed_vec(r, |r| {
             let time_u32 = u32::consensus_decode(r)?;
-            let time = Time::from_consensus(time_u32).map_err(|_| {
+            Time::from_consensus(time_u32).map_err(|_| {
                 Error::from(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid parent bead timestamp in TimeVec",
                 ))
-            })?;
-            vec.push(time);
-        }
-        Ok(TimeVec(vec))
+            })
+        })
+        .map(TimeVec)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -74,14 +87,7 @@ impl Encodable for TxIdVec {
 }
 impl Decodable for TxIdVec {
     fn consensus_decode<R: Read + ?Sized>(r: &mut R) -> Result<Self, Error> {
-        let len = u64::consensus_decode(r)?;
-        // Same peer-supplied length cap as TimeVec above.
-        let max_capacity = MAX_VEC_SIZE / 4 / core::mem::size_of::<Txid>();
-        let mut vec = Vec::with_capacity(core::cmp::min(len as usize, max_capacity));
-        for _ in 0..len {
-            vec.push(Txid::consensus_decode(r)?);
-        }
-        Ok(Self(vec))
+        decode_len_prefixed_vec(r, Txid::consensus_decode).map(Self)
     }
 }
 
