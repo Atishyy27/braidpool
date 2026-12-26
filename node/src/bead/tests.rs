@@ -574,7 +574,7 @@ fn maximal_bead() -> Bead {
 #[test]
 fn test_a_maximal_honest_bead_fits_max_bead_size() {
     use super::{MAX_BEAD_SIZE, SYNC_RESPONSE_FRAMING};
-    use crate::ibd_manager::IBD_BATCH_SIZE;
+    use crate::sync::IBD_BATCH_SIZE;
 
     let bead = maximal_bead();
     let bytes = serialize(&bead);
