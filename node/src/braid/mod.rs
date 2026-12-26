@@ -1,5 +1,7 @@
 use crate::bead::Bead;
-use crate::utils::BeadHash;
+use crate::config::PoolNetwork;
+use crate::error::BraidError;
+use crate::utils::{compute_block_hash, BeadHash};
 use num::BigUint;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -30,15 +32,18 @@ pub struct Braid {
     pub beads: Vec<Bead>,
     pub tips: HashSet<usize>,
     pub cohorts: Vec<Cohort>,
+    pub cohort_map: HashMap<usize, usize>,
     pub cohort_tips: Vec<HashSet<usize>>,
     pub orphan_beads: Vec<Bead>,
     pub genesis_beads: HashSet<usize>,
     pub bead_index_mapping: HashMap<BeadHash, usize>,
+    //For computing block_hash accordingly
+    pub network: PoolNetwork,
 }
 
 impl Braid {
     ///Initializing the Braid object for keeping track of current state of Braid
-    pub fn new(genesis_beads: Vec<Bead>) -> Self {
+    pub fn new(genesis_beads: Vec<Bead>, network: PoolNetwork) -> Self {
         let mut beads = Vec::new();
         let mut bead_indices = HashSet::new();
         let mut bead_index_mapping = HashMap::new();
@@ -46,7 +51,7 @@ impl Braid {
         for (index, bead) in genesis_beads.into_iter().enumerate() {
             beads.push(bead.clone());
             bead_indices.insert(index);
-            bead_index_mapping.insert(bead.block_header.block_hash(), index);
+            bead_index_mapping.insert(compute_block_hash(&bead.block_header, network), index);
         }
         let mut genesis_cohort: Vec<Cohort> = Vec::new();
         if bead_indices.len() != 0 {
@@ -55,17 +60,26 @@ impl Braid {
         Braid {
             beads,
             tips: bead_indices.clone(),
+            cohort_map: bead_indices.iter().map(|&idx| (idx, 0)).collect(),
             cohorts: genesis_cohort,
             cohort_tips: vec![HashSet::from(bead_indices.clone())],
             orphan_beads: Vec::new(),
             genesis_beads: bead_indices,
             bead_index_mapping,
+            network,
         }
     }
+
+    /// Computes the block hash for a bead using this braid's network configuration
+    pub fn compute_bead_hash(&self, bead: &Bead) -> BeadHash {
+        compute_block_hash(&bead.block_header, self.network)
+    }
+
     pub fn reset(&mut self) {
         self.beads.clear();
         self.tips.clear();
         self.cohorts.clear();
+        self.cohort_map.clear();
         self.cohort_tips.clear();
         self.orphan_beads.clear();
         self.genesis_beads.clear();
@@ -79,11 +93,11 @@ impl Braid {
     pub fn extend(&mut self, bead: &Bead) -> AddBeadStatus {
         // If the braid is empty and bead has no parents, treat as genesis bead
         if self.beads.is_empty() && bead.committed_metadata.parents.is_empty() {
-            tracing::info!(
-                "I AM A GENESIS BEAD ! - {:?}",
-                bead.block_header.block_hash()
+            tracing::debug!(
+                "Genesis beadhash - {:?}",
+                compute_block_hash(&bead.block_header, self.network)
             );
-            *self = Braid::new(vec![bead.clone()]);
+            *self = Braid::new(vec![bead.clone()], self.network);
             // Genesis resets the braid, so there is never an existing orphan set
             // to promote here.
             return AddBeadStatus::BeadAdded {
@@ -108,12 +122,8 @@ impl Braid {
             }
         }
         // Already seen this bead
-        let bead_hash = bead.block_header.block_hash();
-        if self
-            .beads
-            .iter()
-            .any(|b| b.block_header.block_hash() == bead_hash)
-        {
+        let bead_hash = self.compute_bead_hash(bead);
+        if self.bead_index_mapping.contains_key(&bead_hash) {
             return AddBeadStatus::DagAlreadyContainsBead;
         }
 
@@ -183,6 +193,10 @@ impl Braid {
         // Construct a sub-braid from dangling and compute any new cohorts
         // Here, we just create a new cohort with dangling beads
         if !dangling.is_empty() {
+            let new_cohort_index = self.cohorts.len();
+            for &idx in &dangling {
+                self.cohort_map.insert(idx, new_cohort_index);
+            }
             self.cohorts.push(Cohort(dangling));
             self.cohort_tips.push(self.tips.clone());
         }
@@ -241,6 +255,28 @@ impl Braid {
         }
         promoted
     }
+    pub fn resolve_parents(&self, bead: &Bead) -> Result<Vec<(u64, u32)>, BraidError> {
+        bead.committed_metadata
+            .parents
+            .iter()
+            .map(|parent_hash| {
+                let &parent_index =
+                    self.bead_index_mapping
+                        .get(parent_hash)
+                        .ok_or(BraidError::MissingParent {
+                            bead: compute_block_hash(&bead.block_header, self.network),
+                            parent: *parent_hash,
+                        })?;
+                Ok((
+                    parent_index as u64,
+                    self.beads[parent_index]
+                        .committed_metadata
+                        .start_timestamp
+                        .to_consensus_u32(),
+                ))
+            })
+            .collect()
+    }
 
     pub fn check_genesis_beads(&self, genesis_beads: &Vec<BeadHash>) -> GenesisCheckStatus {
         if (genesis_beads.len() != self.genesis_beads.len()) {
@@ -249,7 +285,7 @@ impl Braid {
         for bead_hash in genesis_beads {
             let index = self.bead_index_mapping.get(bead_hash);
             let bead_exists = match index {
-                Some(idx) => self.genesis_beads.contains(idx),
+                Some(&idx) => self.genesis_beads.contains(&idx),
                 None => false,
             };
             if !bead_exists {
@@ -261,7 +297,7 @@ impl Braid {
 
     pub fn insert_genesis_beads(&mut self, genesis_beads: Vec<Bead>) {
         for bead in genesis_beads {
-            let bead_hash = bead.block_header.block_hash();
+            let bead_hash = self.compute_bead_hash(&bead);
             if !self.bead_index_mapping.contains_key(&bead_hash) {
                 self.beads.push(bead.clone());
                 let new_index = self.beads.len() - 1;
@@ -270,15 +306,14 @@ impl Braid {
             }
         }
     }
-    /// utility function for GetBeadsAfter request
-    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>) -> Option<Vec<Bead>> {
+    pub fn get_beads_after(&self, old_tips: Vec<BeadHash>, limit: usize) -> Option<Vec<Bead>> {
         let old_tips: HashSet<BeadHash> = old_tips.into_iter().collect();
         tracing::warn!(
             old_tips=?old_tips,"Tips received from the peer for which beads are requested for during IBD"
         );
         //In case no tips are present i.e. the new braid-node has been initialized
         if old_tips.len() == 0 {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
         let mut response_beads = Vec::new();
         let mut smallest_index = usize::MAX;
@@ -292,35 +327,34 @@ impl Braid {
         }
         //If somehow no bead matched that can be due to possible latency/fork so send all the beads instead as fallback
         if smallest_index == usize::MAX {
-            return Some(self.beads.clone());
+            return Some(self.beads.iter().take(limit).cloned().collect());
         }
 
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible index from all the tips",
 
         );
-        // just iterating over the vector of cohorts for now, this needs to be changed to use a more efficient retrieval of cohort index given bead hash
-        let mut smallest_cohort_index = usize::MAX;
-        for (idx, cohort) in self.cohorts.iter().enumerate() {
-            if cohort.0.contains(&smallest_index) {
-                //Finding the cohort for which the smallest index is a part of
-                smallest_cohort_index = idx;
-                break;
-            }
-        }
-        if smallest_cohort_index == usize::MAX {
-            return Some(self.beads.clone());
-        }
+        let mut smallest_cohort_index = match self.cohort_map.get(&smallest_index) {
+            Some(&idx) => idx,
+            None => return Some(self.beads.iter().take(limit).cloned().collect()),
+        };
         tracing::debug!(
             smallest_index=?smallest_index,"Smallest possible cohort index for which the given smallest index is a part of",
         );
-        while smallest_cohort_index < self.cohorts.len() {
+        'cohort_walk: while smallest_cohort_index < self.cohorts.len() {
             let cohort = &self.cohorts[smallest_cohort_index];
-            for bead_index in &cohort.0 {
-                let curr_bead = self.beads[*bead_index].clone();
+            // HashSet iteration order is non-deterministic; sort by bead-index so
+            // the wire response is reproducible across runs and peers.
+            let mut sorted_indices: Vec<usize> = cohort.0.iter().copied().collect();
+            sorted_indices.sort();
+            for bead_index in sorted_indices {
+                let curr_bead = self.beads[bead_index].clone();
                 //Not including the beads that are already present in old_tips
-                if !old_tips.contains(&curr_bead.block_header.block_hash()) {
+                if !old_tips.contains(&self.compute_bead_hash(&curr_bead)) {
                     response_beads.push(curr_bead);
+                    if response_beads.len() >= limit {
+                        break 'cohort_walk;
+                    }
                 } else {
                     tracing::debug!("This bead is already present in old tips thus skipping");
                 }
@@ -394,7 +428,8 @@ pub mod consensus_functions {
         //utilizing the passed arguments as of parents instead of the internal braid one
         let current_beads = &braid_obj.beads;
         for bead in current_beads {
-            let current_bead_index = braid_obj.bead_index_mapping[&bead.block_header.block_hash()];
+            let current_bead_index =
+                braid_obj.bead_index_mapping[&braid_obj.compute_bead_hash(bead)];
             let parents = match parents.get(&current_bead_index) {
                 Some(b) => b,
                 _ => {
@@ -439,7 +474,7 @@ pub mod consensus_functions {
 
         let current_beads = &braid_obj.beads;
         for bead in current_beads {
-            let current_bead_idx = braid_obj.bead_index_mapping[&bead.block_header.block_hash()];
+            let current_bead_idx = braid_obj.bead_index_mapping[&braid_obj.compute_bead_hash(bead)];
             let parents = &parents[&current_bead_idx];
 
             for parent_bead_idx in parents.iter() {
@@ -606,7 +641,8 @@ pub mod consensus_functions {
             ancestors.insert(current_block_idx, value_set);
         }
         for parent_idx in &parents[&current_block_idx] {
-            let current_parent_blockhash = braid_obj.beads[*parent_idx].block_header.block_hash();
+            let current_parent_blockhash =
+                braid_obj.compute_bead_hash(&braid_obj.beads[*parent_idx]);
             if ancestors.contains_key(&parent_idx) == false {
                 updating_ancestors(&braid_obj, current_parent_blockhash, ancestors, &parents);
             }
@@ -709,7 +745,8 @@ pub mod consensus_functions {
                 oldcohort = cohort.clone();
                 let mut key_set: HashSet<usize> = ancestor.keys().copied().collect();
                 for bead in tail.difference(&key_set) {
-                    let current_bead_blockhash = braid_obj.beads[*bead].block_header.block_hash();
+                    let current_bead_blockhash =
+                        braid_obj.compute_bead_hash(&braid_obj.beads[*bead]);
                     updating_ancestors(braid_obj, current_bead_blockhash, &mut ancestor, parents);
                 }
 
@@ -933,7 +970,7 @@ pub mod consensus_functions {
             let sub_children = get_sub_braid(braid_obj, &curr_cohort, &children);
             let mut sub_descendants: HashMap<usize, HashSet<usize>> = HashMap::new();
             for bead in &curr_cohort {
-                let current_bead_hash = braid_obj.beads[*bead].block_header.block_hash();
+                let current_bead_hash = braid_obj.compute_bead_hash(&braid_obj.beads[*bead]);
                 get_all_ancestors(
                     braid_obj,
                     current_bead_hash,
@@ -1061,8 +1098,7 @@ pub mod consensus_functions {
         let max_gensis_bead = genesis_beads
             .iter()
             .max_by(|a, b| bead_cmp(**a, **b, &descendant_work_braid, &ancestor_work).unwrap())
-            .ok_or(HighestWorkBeadFetchFailed)
-            .unwrap();
+            .ok_or(HighestWorkBeadFetchFailed)?;
         //populating the highest work path with indices representing the beads involved from the
         //entire braid for computation of highest work path
         let mut highest_work_path: Vec<usize> = vec![*max_gensis_bead];
@@ -1079,8 +1115,7 @@ pub mod consensus_functions {
             let max_bead = current_bead_children_set
                 .iter()
                 .max_by(|a, b| bead_cmp(**a, **b, &descendant_work_braid, &ancestor_work).unwrap())
-                .ok_or(HighestWorkBeadFetchFailed)
-                .unwrap();
+                .ok_or(HighestWorkBeadFetchFailed)?;
             highest_work_path.push(*max_bead);
         }
 
@@ -1160,7 +1195,7 @@ pub mod consensus_functions {
         let head = cohort_head(braid_obj, cohort, parents, Some(children));
 
         for bead in cohort {
-            let current_bead_hash = braid_obj.beads[*bead].block_header.block_hash();
+            let current_bead_hash = braid_obj.compute_bead_hash(&braid_obj.beads[*bead]);
             get_all_ancestors(braid_obj, current_bead_hash, &mut ancestors, parents);
             if let Some(ancestor_beads) = ancestors.get(&bead) {
                 for ancestor_bead in ancestor_beads {

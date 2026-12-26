@@ -54,9 +54,9 @@ pub struct Cli {
     #[arg(long)]
     pub rpcpass: Option<String>,
 
-    /// Which network to use. Valid options are mainnet, testnet4, signet, cpunet (preferred)
-    #[arg(long, default_value = "main")]
-    pub network: Option<String>,
+    ///Required cli param to be passed during spawning of braidpool-node
+    #[arg(long, required = true)]
+    pub network: String,
 
     /// Use this cookie file for bitcoin RPC
     #[arg(long, default_value = DEFAULT_RPC_COOKIE)]
@@ -73,6 +73,46 @@ pub struct Cli {
     /// Path to Bitcoin Core IPC socket (Unix domain socket on Linux/macOS)
     #[arg(long, default_value = DEFAULT_IPC_SOCKET)]
     pub ipc_socket: String,
+
+    /// Enable audit mode (proxy to upstream pool)
+    #[arg(long, default_value = "false")]
+    pub audit: bool,
+
+    /// Upstream pool hostname (required if audit is enabled)
+    #[arg(long)]
+    pub upstream_host: Option<String>,
+
+    /// Upstream pool port the default is 3334 (for Ocean)
+    #[arg(long, default_value = "3334")]
+    pub upstream_port: u16,
+
+    /// Upstream pool username (Bitcoin address for payout)
+    #[arg(long)]
+    pub upstream_username: Option<String>,
+
+    /// Upstream pool password (default: "x")
+    #[arg(long, default_value = "x")]
+    pub upstream_password: String,
+
+    /// Weak difficulty for the miner in audit mode
+    #[arg(long)]
+    pub miner_difficulty: Option<f64>,
+
+    /// Maximum number of simultaneous downstream miner connections.
+    /// New connections are rejected once this limit is reached.
+    #[arg(long, default_value_t = crate::MAX_DOWNSTREAM_CONNECTIONS, value_parser = parse_nonzero_usize)]
+    pub max_downstream_connections: usize,
+}
+
+fn parse_nonzero_usize(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    if n == 0 {
+        Err("must be at least 1".to_string())
+    } else {
+        Ok(n)
+    }
 }
 
 #[cfg(test)]
@@ -82,7 +122,14 @@ mod tests {
 
     #[test]
     fn rpc_bind_parses_socket_address() {
-        let cli = Cli::try_parse_from(["braid", "--rpc-bind", "127.0.0.1:1234"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "braid",
+            "--network",
+            "cpunet",
+            "--rpc-bind",
+            "127.0.0.1:1234",
+        ])
+        .unwrap();
 
         assert_eq!(cli.rpc_bind.ip().to_string(), "127.0.0.1");
         assert_eq!(cli.rpc_bind.port(), 1234);

@@ -3,12 +3,16 @@ use crate::braid::consensus_functions;
 use crate::braid::consensus_functions::highest_work_path;
 use crate::braid::AddBeadStatus;
 use crate::braid::Braid;
+#[cfg(test)]
+use crate::config::PoolNetwork;
+use crate::db::BraidpoolDBTypes;
 use crate::ipc::client::QueueStats;
 use crate::peer_manager::PeerManager;
 use crate::stratum;
 use crate::stratum::BlockTemplate;
+#[cfg(test)]
+use crate::utils::compute_block_hash;
 use crate::utils::BeadHash;
-use bitcoin::block::HeaderExt;
 use bitcoin::Transaction;
 use futures::lock::Mutex;
 use jsonrpsee::core::async_trait;
@@ -86,7 +90,7 @@ pub trait Rpc {
     #[method(name = "gethighestworkpathbycount")]
     async fn get_highest_work_path_by_count(
         &self,
-        limit: u8,
+        limit: u64,
     ) -> Result<Vec<String>, ErrorObjectOwned>;
 
     #[method(name = "getipcstats")]
@@ -274,6 +278,7 @@ pub struct RpcServerImpl {
     rpc_proxy_tx: mpsc::UnboundedSender<RpcProxyCommand>,
     bitcoin_rpc_config: Option<BitcoinRpcConfig>,
     dashboard_events: Arc<DashboardEvents>,
+    db_tx: mpsc::Sender<BraidpoolDBTypes>,
 }
 
 impl RpcServerImpl {
@@ -284,6 +289,7 @@ impl RpcServerImpl {
         latest_block_template: Arc<Mutex<BlockTemplate>>,
         rpc_proxy_tx: mpsc::UnboundedSender<RpcProxyCommand>,
         bitcoin_rpc_config: Option<BitcoinRpcConfig>,
+        db_tx: mpsc::Sender<BraidpoolDBTypes>,
     ) -> Self {
         Self {
             braid_arc: braid_shared_pointer,
@@ -293,6 +299,7 @@ impl RpcServerImpl {
             rpc_proxy_tx,
             bitcoin_rpc_config,
             dashboard_events: DashboardEvents::new(),
+            db_tx,
         }
     }
 
@@ -312,7 +319,7 @@ impl RpcServer for RpcServerImpl {
         let bead = braid_data
             .beads
             .iter()
-            .find(|bead| bead.block_header.block_hash() == hash)
+            .find(|bead| braid_data.compute_bead_hash(bead) == hash)
             .cloned();
 
         bead.ok_or_else(|| ErrorObjectOwned::owned(3, "Bead not found", None::<()>))
@@ -322,17 +329,33 @@ impl RpcServer for RpcServerImpl {
         let bead: Bead = serde_json::from_str(&bead_data).map_err(|e| {
             ErrorObjectOwned::owned(1, format!("Invalid bead data: {}", e), None::<()>)
         })?;
-        let bead_hash = bead.block_header.block_hash();
+        let mut braid_data = self.braid_arc.write().await;
+        let bead_hash = braid_data.compute_bead_hash(&bead);
         info!(
             hash = %bead_hash,
             "Add bead request received"
         );
-        let mut braid_data = self.braid_arc.write().await;
         let success_status = braid_data.extend(&bead);
-        drop(braid_data);
 
         match success_status {
-            AddBeadStatus::BeadAdded { .. } => {
+            AddBeadStatus::BeadAdded { promoted_orphans } => {
+                if let Err(error) = crate::db::persist_added_bead(
+                    &braid_data,
+                    &bead,
+                    promoted_orphans.iter(),
+                    &self.db_tx,
+                )
+                .await
+                {
+                    drop(braid_data);
+                    error!(error = %error, hash = %bead_hash, "Failed to persist bead added via RPC");
+                    return Err(ErrorObjectOwned::owned(
+                        5,
+                        format!("Failed to persist bead: {}", error),
+                        None::<()>,
+                    ));
+                }
+                drop(braid_data);
                 let _ = self.dashboard_events.new_bead.send(Some(bead));
                 Ok("Bead added successfully".to_string())
             }
@@ -351,7 +374,7 @@ impl RpcServer for RpcServerImpl {
         let tips: Vec<BeadHash> = braid_data
             .tips
             .iter()
-            .map(|&index| braid_data.beads[index].block_header.block_hash())
+            .map(|&index| braid_data.compute_bead_hash(&braid_data.beads[index]))
             .collect();
         info!(tip_count = %tips.len(), "Get tips request received");
         let tips_str: Vec<String> = tips.iter().map(|h| h.to_string()).collect();
@@ -384,9 +407,8 @@ impl RpcServer for RpcServerImpl {
                 .0
                 .iter()
                 .map(|index| {
-                    braid_data.beads[*index]
-                        .block_header
-                        .block_hash()
+                    braid_data
+                        .compute_bead_hash(&braid_data.beads[*index])
                         .to_string()
                 })
                 .collect();
@@ -416,7 +438,7 @@ impl RpcServer for RpcServerImpl {
         let genesis_bead_index = braid_data.genesis_beads.iter().next().unwrap();
         let genesis_bead = &braid_data.beads[*genesis_bead_index];
 
-        Ok(genesis_bead.block_header.block_hash().to_string())
+        Ok(braid_data.compute_bead_hash(genesis_bead).to_string())
     }
 
     async fn get_miner_info(&self) -> Result<Vec<String>, ErrorObjectOwned> {
@@ -641,7 +663,7 @@ impl RpcServer for RpcServerImpl {
         let bead = braid_data
             .beads
             .iter()
-            .find(|b| b.block_header.block_hash() == hash)
+            .find(|b| braid_data.compute_bead_hash(b) == hash)
             .cloned();
 
         match bead {
@@ -669,7 +691,7 @@ impl RpcServer for RpcServerImpl {
         let braid_data = self.braid_arc.read().await;
 
         let parent_index = match braid_data.bead_index_mapping.get(&parent_hash) {
-            Some(index) => *index,
+            Some(&index) => index,
             None => return Err(ErrorObjectOwned::owned(3, "Bead not found", None::<()>)),
         };
 
@@ -690,9 +712,8 @@ impl RpcServer for RpcServerImpl {
             Some(child_indices) => child_indices
                 .iter()
                 .map(|&index| {
-                    braid_data.beads[index]
-                        .block_header
-                        .block_hash()
+                    braid_data
+                        .compute_bead_hash(&braid_data.beads[index])
                         .to_string()
                 })
                 .collect(),
@@ -703,11 +724,20 @@ impl RpcServer for RpcServerImpl {
 
     async fn get_highest_work_path_by_count(
         &self,
-        limit: u8,
+        limit: u64,
     ) -> Result<Vec<String>, ErrorObjectOwned> {
         info!(limit = %limit, "Get highest work path by count request received");
 
         let braid_data = self.braid_arc.read().await;
+
+        // Return the "no beads" error before computing the path on an empty braid
+        if braid_data.beads.is_empty() {
+            return Err(ErrorObjectOwned::owned(
+                7,
+                "No beads available in the braid. Cannot compute highest work path. Add beads to the braid first.",
+                None::<()>,
+            ));
+        }
 
         let mut parents_map: HashMap<usize, HashSet<usize>> = HashMap::new();
         for (index, bead) in braid_data.beads.iter().enumerate() {
@@ -735,16 +765,8 @@ impl RpcServer for RpcServerImpl {
             };
 
         let available_count = bead_list.len();
-        let requested_limit = limit as usize;
 
-        // Handle empty braid case
-        if available_count == 0 {
-            return Err(ErrorObjectOwned::owned(
-                7,
-                "No beads available in the braid. Cannot compute highest work path. Add beads to the braid first.",
-                None::<()>,
-            ));
-        }
+        let requested_limit = limit as usize;
 
         // Validate that limit is greater than zero
         if requested_limit == 0 {
@@ -758,25 +780,14 @@ impl RpcServer for RpcServerImpl {
             ));
         }
 
-        // Validate that the requested limit doesn't exceed available beads
-        if requested_limit > available_count {
-            return Err(ErrorObjectOwned::owned(
-                6,
-                format!(
-                    "Requested limit ({}) exceeds available beads in highest work path. The maximum available count is {}. Please use a limit between 1 and {}. You can use 'getbeadcount' to check the total number of beads in the braid.",
-                    requested_limit, available_count, available_count
-                ),
-                None::<()>,
-            ));
-        }
-
+        let effective_limit = requested_limit.min(available_count);
+        let skip_count = available_count.saturating_sub(effective_limit);
         let hw_path_hashes: Vec<String> = bead_list
             .iter()
-            .take(requested_limit)
+            .skip(skip_count)
             .map(|&index| {
-                braid_data.beads[index]
-                    .block_header
-                    .block_hash()
+                braid_data
+                    .compute_bead_hash(&braid_data.beads[index])
                     .to_string()
             })
             .collect();
@@ -840,9 +851,8 @@ impl RpcServer for RpcServerImpl {
             .tips
             .iter()
             .map(|&index| {
-                braid_data.beads[index]
-                    .block_header
-                    .block_hash()
+                braid_data
+                    .compute_bead_hash(&braid_data.beads[index])
                     .to_string()
             })
             .collect();
@@ -851,9 +861,8 @@ impl RpcServer for RpcServerImpl {
             .genesis_beads
             .iter()
             .map(|&index| {
-                braid_data.beads[index]
-                    .block_header
-                    .block_hash()
+                braid_data
+                    .compute_bead_hash(&braid_data.beads[index])
                     .to_string()
             })
             .collect();
@@ -900,7 +909,7 @@ impl RpcServer for RpcServerImpl {
         let bead = braid_data
             .beads
             .iter()
-            .find(|bead| bead.block_header.block_hash() == hash)
+            .find(|bead| braid_data.compute_bead_hash(bead) == hash)
             .cloned()
             .ok_or_else(|| ErrorObjectOwned::owned(
                 3,
@@ -1095,6 +1104,7 @@ pub async fn run_rpc_server(
     latest_block_template: Arc<Mutex<BlockTemplate>>,
     rpc_proxy_tx: mpsc::UnboundedSender<RpcProxyCommand>,
     bitcoin_rpc_config: Option<BitcoinRpcConfig>,
+    db_tx: mpsc::Sender<BraidpoolDBTypes>,
 ) -> Result<(SocketAddr, Arc<DashboardEvents>), ()> {
     //Initializing the middleware
     let rpc_middleware =
@@ -1119,6 +1129,7 @@ pub async fn run_rpc_server(
         latest_block_template,
         rpc_proxy_tx,
         bitcoin_rpc_config.clone(),
+        db_tx,
     );
     let dashboard_notification_ref = rpc_impl.dashboard_events();
     let handle = server.start(rpc_impl.into_rpc());
@@ -1204,13 +1215,25 @@ async fn call_bitcoin_rpc_direct(
         .result
         .ok_or_else(|| "RPC response missing result field".into())
 }
-
+/// Returns a DB command sender backed by a background task that drains the
+/// channel, so tests can construct an [`RpcServerImpl`] without a real DB
+/// handler while keeping `db_tx.send(..)` calls succeeding.
+#[cfg(test)]
+fn test_db_tx() -> mpsc::Sender<BraidpoolDBTypes> {
+    let (tx, mut rx) =
+        mpsc::channel::<BraidpoolDBTypes>(crate::db::db_handlers::DB_CHANNEL_CAPACITY);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    tx
+}
 #[tokio::test]
 pub async fn test_extend_rpc() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -1222,6 +1245,7 @@ pub async fn test_extend_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1229,7 +1253,13 @@ pub async fn test_extend_rpc() {
     let target_uri = format!("http://{}", server_addr);
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
-    let new_bead = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
+    let new_bead = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
     let bead_json_str = serde_json::to_string(&new_bead).expect("Failed to serialize bead");
 
     let mut params = ArrayParams::new();
@@ -1254,7 +1284,10 @@ pub async fn test_same_bead_extend() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     //Initializing the test server
     let rpc_middleware =
         jsonrpsee::server::middleware::rpc::RpcServiceBuilder::new().layer_fn(LoggingMiddleware);
@@ -1274,13 +1307,20 @@ pub async fn test_same_bead_extend() {
             tx
         },
         None, // No Bitcoin RPC config for tests
+        test_db_tx(),
     );
     let _handle = server.start(rpc_impl.into_rpc());
 
     let target_uri = format!("http://{}", server_addr);
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
-    let new_bead = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
+    let new_bead = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
 
     let bead_json_str = serde_json::to_string(&new_bead).expect("Failed to serialize bead");
 
@@ -1302,13 +1342,34 @@ pub async fn test_same_bead_extend() {
 #[tokio::test]
 pub async fn test_cohort_count_rpc() {
     let test_bead_1 = create_test_bead(1, None);
-    let test_bead_2 = create_test_bead(2, Some(test_bead_1.block_header.block_hash()));
-    let test_bead_3 = create_test_bead(3, Some(test_bead_2.block_header.block_hash()));
-    let test_bead_4 = create_test_bead(2, Some(test_bead_3.block_header.block_hash()));
+    let test_bead_2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead_1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
+    let test_bead_3 = create_test_bead(
+        3,
+        Some(compute_block_hash(
+            &test_bead_2.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
+    let test_bead_4 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead_3.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
 
     let genesis_beads = vec![test_bead_1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
 
     //Initializing the test server
     let rpc_middleware =
@@ -1329,6 +1390,7 @@ pub async fn test_cohort_count_rpc() {
             tx
         },
         None, // No Bitcoin RPC config for tests
+        test_db_tx(),
     );
     let _handle = server.start(rpc_impl.into_rpc());
 
@@ -1381,7 +1443,10 @@ pub async fn test_get_bead_count_cli_flow() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
 
     // Start RPC server
     let (server_addr, _) = run_rpc_server(
@@ -1395,6 +1460,7 @@ pub async fn test_get_bead_count_cli_flow() {
             tx
         },
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1414,9 +1480,18 @@ pub async fn test_get_bead_count_cli_flow() {
 #[tokio::test]
 pub async fn test_get_tips_cli_flow() {
     let test_bead1 = create_test_bead(1, None);
-    let test_bead2 = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
+    let test_bead2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
     let genesis_beads = vec![test_bead1.clone()];
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
 
     // Add second bead
     {
@@ -1436,6 +1511,7 @@ pub async fn test_get_tips_cli_flow() {
             tx
         },
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1453,7 +1529,7 @@ pub async fn test_get_tips_cli_flow() {
     assert_eq!(tips_vec.len(), 1); // Should have 1 tip (test_bead2)
     assert_eq!(
         tips_vec[0],
-        test_bead2.block_header.block_hash().to_string()
+        compute_block_hash(&test_bead2.block_header, PoolNetwork::Cpunet).to_string()
     );
 }
 
@@ -1462,7 +1538,10 @@ pub async fn test_get_bead_rpc() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -1473,6 +1552,7 @@ pub async fn test_get_bead_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1480,7 +1560,7 @@ pub async fn test_get_bead_rpc() {
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
     // Test getbead for existing bead
-    let bead_hash = test_bead1.block_header.block_hash().to_string();
+    let bead_hash = compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string();
     let mut params = ArrayParams::new();
     params.insert(bead_hash.clone()).unwrap();
 
@@ -1490,7 +1570,7 @@ pub async fn test_get_bead_rpc() {
     assert!(response.is_ok());
     let fetched_bead = response.unwrap();
     assert_eq!(
-        fetched_bead.block_header.block_hash().to_string(),
+        compute_block_hash(&fetched_bead.block_header, PoolNetwork::Cpunet).to_string(),
         bead_hash
     );
 
@@ -1514,10 +1594,19 @@ pub async fn test_get_bead_rpc() {
 #[tokio::test]
 pub async fn test_get_cohort_rpc() {
     let test_bead_1 = create_test_bead(1, None); // cohort 0
-    let test_bead_2 = create_test_bead(2, Some(test_bead_1.block_header.block_hash())); // cohort 1
+    let test_bead_2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead_1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    ); // cohort 1
     let genesis_beads = vec![test_bead_1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     {
         let mut braid_guard = braid.write().await;
         braid_guard.extend(&test_bead_2);
@@ -1533,6 +1622,7 @@ pub async fn test_get_cohort_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1550,7 +1640,7 @@ pub async fn test_get_cohort_rpc() {
     assert_eq!(cohort_hashes.len(), 1);
     assert_eq!(
         cohort_hashes[0],
-        test_bead_2.block_header.block_hash().to_string()
+        compute_block_hash(&test_bead_2.block_header, PoolNetwork::Cpunet).to_string()
     );
 
     // Test getcohortbyid for non-existing cohort
@@ -1573,7 +1663,10 @@ pub async fn test_get_genesis_rpc() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -1584,6 +1677,7 @@ pub async fn test_get_genesis_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1597,17 +1691,26 @@ pub async fn test_get_genesis_rpc() {
     let genesis_hash = response.unwrap();
     assert_eq!(
         genesis_hash,
-        test_bead1.block_header.block_hash().to_string()
+        compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string()
     );
 }
 
 #[tokio::test]
 pub async fn test_get_parents_and_children_rpc() {
     let test_bead1 = create_test_bead(1, None);
-    let test_bead2 = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
+    let test_bead2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     {
         let mut braid_guard = braid.write().await;
         braid_guard.extend(&test_bead2);
@@ -1623,6 +1726,7 @@ pub async fn test_get_parents_and_children_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1630,7 +1734,7 @@ pub async fn test_get_parents_and_children_rpc() {
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
     // Test getparents for bead2
-    let bead2_hash = test_bead2.block_header.block_hash().to_string();
+    let bead2_hash = compute_block_hash(&test_bead2.block_header, PoolNetwork::Cpunet).to_string();
     let mut params = ArrayParams::new();
     params.insert(bead2_hash.clone()).unwrap();
     let response: Result<Vec<String>, jsonrpsee::core::ClientError> =
@@ -1641,11 +1745,11 @@ pub async fn test_get_parents_and_children_rpc() {
     assert_eq!(parent_hashes.len(), 1);
     assert_eq!(
         parent_hashes[0],
-        test_bead1.block_header.block_hash().to_string()
+        compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string()
     );
 
     // Test getchildren for bead1
-    let bead1_hash = test_bead1.block_header.block_hash().to_string();
+    let bead1_hash = compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string();
     let mut params = ArrayParams::new();
     params.insert(bead1_hash).unwrap();
     let response: Result<Vec<String>, jsonrpsee::core::ClientError> =
@@ -1670,11 +1774,26 @@ pub async fn test_get_parents_and_children_rpc() {
 #[tokio::test]
 pub async fn test_get_hwpath_rpc() {
     let test_bead1 = create_test_bead(1, None);
-    let test_bead2 = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
-    let test_bead3 = create_test_bead(3, Some(test_bead2.block_header.block_hash()));
+    let test_bead2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
+    let test_bead3 = create_test_bead(
+        3,
+        Some(compute_block_hash(
+            &test_bead2.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
     {
         let mut braid_guard = braid.write().await;
         braid_guard.extend(&test_bead2);
@@ -1691,6 +1810,7 @@ pub async fn test_get_hwpath_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1698,7 +1818,7 @@ pub async fn test_get_hwpath_rpc() {
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
     let mut params = ArrayParams::new();
-    params.insert(10 as u8).unwrap();
+    params.insert(10 as u64).unwrap();
     let response: Result<Vec<String>, jsonrpsee::core::ClientError> =
         client.request("gethighestworkpathbycount", params).await;
 
@@ -1708,7 +1828,7 @@ pub async fn test_get_hwpath_rpc() {
 
     // Test with limit
     let mut params = ArrayParams::new();
-    params.insert(2 as u8).unwrap();
+    params.insert(2 as u64).unwrap();
     let response: Result<Vec<String>, jsonrpsee::core::ClientError> =
         client.request("gethighestworkpathbycount", params).await;
 
@@ -1718,11 +1838,13 @@ pub async fn test_get_hwpath_rpc() {
 }
 
 #[tokio::test]
-pub async fn test_get_braid_info_rpc() {
-    let test_bead1 = create_test_bead(1, None);
-    let genesis_beads = vec![test_bead1.clone()];
-
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+pub async fn test_get_hwpath_rpc_empty_braid() {
+    // For an empty braid the RPC must answer with the "no beads" error
+    // instead of panicking inside highest_work_path.
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        Vec::new(),
+        PoolNetwork::Cpunet,
+    )));
 
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
@@ -1734,6 +1856,48 @@ pub async fn test_get_braid_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
+    )
+    .await
+    .unwrap();
+    let target_uri = format!("http://{}", server_addr);
+    let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
+
+    let mut params = ArrayParams::new();
+    params.insert(10_u64).unwrap();
+    let response: Result<Vec<String>, jsonrpsee::core::ClientError> =
+        client.request("gethighestworkpathbycount", params).await;
+
+    match response {
+        Err(jsonrpsee::core::ClientError::Call(error)) => assert_eq!(error.code(), 7),
+        other => panic!(
+            "expected RPC error code 7 for an empty braid, got {:?}",
+            other
+        ),
+    }
+}
+
+#[tokio::test]
+pub async fn test_get_braid_info_rpc() {
+    let test_bead1 = create_test_bead(1, None);
+    let genesis_beads = vec![test_bead1.clone()];
+
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
+
+    let (proxy_tx, _) = mpsc::unbounded_channel();
+
+    let (server_addr, _) = run_rpc_server(
+        Arc::clone(&braid),
+        "127.0.0.1:0",
+        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
+        Arc::new(Mutex::new(stratum::BlockTemplate::default())),
+        proxy_tx,
+        None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1751,7 +1915,7 @@ pub async fn test_get_braid_info_rpc() {
     assert_eq!(braid_info.tip_count, 1);
     assert_eq!(
         braid_info.tips[0],
-        test_bead1.block_header.block_hash().to_string()
+        compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string()
     );
 }
 
@@ -1760,7 +1924,10 @@ pub async fn test_get_node_info_rpc() {
     let test_bead1 = create_test_bead(1, None);
     let genesis_beads = vec![test_bead1.clone()];
 
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
 
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
@@ -1772,13 +1939,14 @@ pub async fn test_get_node_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
     let target_uri = format!("http://{}", server_addr);
     let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
 
-    let bead_hash = test_bead1.block_header.block_hash().to_string();
+    let bead_hash = compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string();
     let mut params = ArrayParams::new();
     params.insert(bead_hash).unwrap();
 
@@ -1811,10 +1979,10 @@ pub async fn test_get_peer_info_rpc() {
         PeerId::from(keypair.public())
     }
 
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     // --- 1. Test with no peers ---
@@ -1831,6 +1999,7 @@ pub async fn test_get_peer_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx.clone(),
         None,
+        test_db_tx(),
     );
     let handle_empty = server_empty.start(rpc_impl_empty.into_rpc());
 
@@ -1873,6 +2042,7 @@ pub async fn test_get_peer_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     );
     let handle_with_peers = server_with_peers.start(rpc_impl_with_peers.into_rpc());
 
@@ -1904,10 +2074,10 @@ pub async fn test_get_peer_info_rpc() {
 
 #[tokio::test]
 pub async fn test_get_miner_info_rpc() {
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
 
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
@@ -1915,11 +2085,13 @@ pub async fn test_get_miner_info_rpc() {
     {
         let mut map = stratum_map.write().await;
         let (tx, _) = mpsc::channel(1);
+        let (control_tx, _) = mpsc::channel(1);
         map.downstream_channel_mapping.insert(
             "1.2.3.4:5678".to_string(),
             stratum::ConnectionInfo {
                 connection_id: 0,
                 sender: tx,
+                control_tx,
             },
         );
     }
@@ -1932,6 +2104,7 @@ pub async fn test_get_miner_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -1950,10 +2123,10 @@ pub async fn test_get_miner_info_rpc() {
 pub async fn test_staged_transactions_rpc() {
     use bitcoin::consensus::deserialize;
 
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
     let latest_block = Arc::new(Mutex::new(stratum::BlockTemplate::default()));
 
@@ -1969,6 +2142,7 @@ pub async fn test_staged_transactions_rpc() {
         Arc::clone(&latest_block),
         proxy_tx,
         None,
+        test_db_tx(),
     );
     let handle = server.start(rpc_impl.into_rpc());
 
@@ -2045,10 +2219,10 @@ pub async fn test_staged_transactions_rpc() {
 
 #[tokio::test]
 pub async fn test_get_ipc_stats_rpc() {
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -2059,6 +2233,7 @@ pub async fn test_get_ipc_stats_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -2096,10 +2271,10 @@ pub async fn test_get_ipc_stats_rpc() {
 
 #[tokio::test]
 pub async fn test_get_ipc_stats_rpc_simple() {
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -2110,6 +2285,7 @@ pub async fn test_get_ipc_stats_rpc_simple() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -2147,10 +2323,10 @@ pub async fn test_get_ipc_stats_rpc_simple() {
 
 #[tokio::test]
 pub async fn test_unstage_transactions_rpc_simple() {
-    let braid: Arc<RwLock<braid::Braid>> =
-        Arc::new(RwLock::new(braid::Braid::new(vec![create_test_bead(
-            1, None,
-        )])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![create_test_bead(1, None)],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
 
     let (server_addr, _) = run_rpc_server(
@@ -2161,6 +2337,7 @@ pub async fn test_unstage_transactions_rpc_simple() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -2193,14 +2370,29 @@ pub async fn test_get_mining_info_rpc() {
 
     // Create test beads with known public key
     let test_bead1 = create_test_bead(1, None);
-    let test_bead2 = create_test_bead(2, Some(test_bead1.block_header.block_hash()));
-    let test_bead3 = create_test_bead(3, Some(test_bead2.block_header.block_hash()));
+    let test_bead2 = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_bead1.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
+    let test_bead3 = create_test_bead(
+        3,
+        Some(compute_block_hash(
+            &test_bead2.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
 
     // Get the public key used in test beads
     let test_public_key = test_bead1.committed_metadata.comm_pub_key.to_string();
 
     let genesis_beads = vec![test_bead1.clone()];
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(genesis_beads)));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
 
     // Add additional beads to the braid
     {
@@ -2219,6 +2411,7 @@ pub async fn test_get_mining_info_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -2342,9 +2535,10 @@ pub async fn test_get_mining_info_rpc() {
 #[tokio::test]
 pub async fn test_subscribe_bead_rpc() {
     let test_genesis_bead = create_test_bead(1, None);
-    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(vec![
-        test_genesis_bead.clone(),
-    ])));
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![test_genesis_bead.clone()],
+        PoolNetwork::Cpunet,
+    )));
     let (proxy_tx, _) = mpsc::unbounded_channel();
 
     let (server_addr, dashboard_events) = run_rpc_server(
@@ -2355,6 +2549,7 @@ pub async fn test_subscribe_bead_rpc() {
         Arc::new(Mutex::new(stratum::BlockTemplate::default())),
         proxy_tx,
         None,
+        test_db_tx(),
     )
     .await
     .unwrap();
@@ -2369,7 +2564,13 @@ pub async fn test_subscribe_bead_rpc() {
         .await
         .expect("subscription should be accepted");
     println!("Subscription id received - {:?}", subscription.kind());
-    let new_bead = create_test_bead(2, Some(test_genesis_bead.block_header.block_hash()));
+    let new_bead = create_test_bead(
+        2,
+        Some(compute_block_hash(
+            &test_genesis_bead.block_header,
+            PoolNetwork::Cpunet,
+        )),
+    );
     dashboard_events
         .new_bead
         .send(Some(new_bead.clone()))

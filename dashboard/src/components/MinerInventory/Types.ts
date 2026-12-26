@@ -52,6 +52,10 @@ export type HistoryPoint = {
   timestamp: number;
   totalHashrate: number;
   expectedHashrate: number;
+  // Bitcoin network hashrate in EH/s, plotted on the right axis
+  networkHashrate: number | null;
+  // When the network hashrate sample behind networkHashrate was taken (ms since epoch)
+  networkTimestamp: number | null;
   efficiency: number;
   temperature: number;
   vrTemperature: number;
@@ -65,11 +69,7 @@ export type MinerAlert = {
 };
 export interface MinerTableProps {
   miners: Miner[];
-  minerHistory: Record<string, MinerAnalyticsPoint[]>;
   getAlerts: (miner: Miner) => MinerAlert[];
-  expandedAlerts: Record<string, boolean>;
-  setExpandedAlerts: Dispatch<SetStateAction<Record<string, boolean>>>;
-  statusStyles: Record<Miner['status'], string>;
   onDelete?: (minerId: string) => void;
 }
 export interface MinerDashboardHeaderProps {
@@ -79,9 +79,7 @@ export interface MinerDashboardHeaderProps {
   avgEfficiency: number;
 }
 export interface MinerControlsProps {
-  newMinerIP: string;
-  setNewMinerIP: (ip: string) => void;
-  addMinerByIP: () => void;
   loading: boolean;
   lastUpdate: Date | null;
+  wsConnected: boolean;
 }

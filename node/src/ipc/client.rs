@@ -1,8 +1,10 @@
+use crate::config::PoolNetwork;
 use crate::error::BraidpoolError;
 use crate::init_capnp::init::Client as InitClient;
 use crate::proxy_capnp::thread::Client as ThreadClient;
+use crate::utils::compute_block_hash;
 use crate::TemplateId;
-use bitcoin::BlockHeader;
+use bitcoin::block::Header as BlockHeader;
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
 use futures::FutureExt;
 use std::collections::VecDeque;
@@ -31,6 +33,7 @@ pub struct CheckBlockResult {
 pub struct SubmitBlockResult {
     pub success: bool,
     pub reason: String,
+    pub debug: String,
 }
 
 #[derive(Clone)]
@@ -51,11 +54,21 @@ impl fmt::Debug for BlockTemplate {
 #[derive(Debug, Clone)]
 pub struct BlockTemplateComponents {
     pub header: Vec<u8>,
-    pub coinbase_transaction: Vec<u8>,
+    pub coinbase: CoinbaseTemplate,
     pub fees: Vec<u64>,
     pub coinbase_merkle_path: Vec<Vec<u8>>,
-    pub coinbase_commitment: Vec<u8>,
     pub block_hex: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoinbaseTemplate {
+    pub version: u32,
+    pub sequence: u32,
+    pub script_sig_prefix: Vec<u8>,
+    pub witness: Option<Vec<u8>>,
+    pub block_reward_remaining: u64,
+    pub required_outputs: Vec<bitcoin::TxOut>,
+    pub lock_time: u32,
 }
 
 // Bitcoin notification events
@@ -384,6 +397,10 @@ impl BitcoinRpcClient {
         _rules: Option<Vec<String>>,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut create_block_req = self.mining_interface.create_new_block_request();
+        create_block_req
+            .get()
+            .get_context()?
+            .set_thread(self.thread_client.clone());
         let mut options = create_block_req.get().init_options();
         options.set_block_reserved_weight(4000);
         options.set_use_mempool(true);
@@ -408,6 +425,10 @@ impl BitcoinRpcClient {
         _rules: Option<Vec<String>>,
     ) -> Result<BlockTemplate, Box<dyn Error>> {
         let mut create_block_req = self.mining_interface.create_new_block_request();
+        create_block_req
+            .get()
+            .get_context()?
+            .set_thread(self.thread_client.clone());
         let mut options = create_block_req.get().init_options();
         options.set_block_reserved_weight(4000);
         options.set_use_mempool(true);
@@ -437,7 +458,27 @@ impl BitcoinRpcClient {
             .get_context()?
             .set_thread(self.thread_client.clone());
         let coinbase_response = coinbase_req.send().promise.await?;
-        let coinbase_data = coinbase_response.get()?.get_result()?.to_vec();
+        let coinbase = coinbase_response.get()?.get_result()?;
+        let required_outputs_reader = coinbase.get_required_outputs()?;
+        let mut required_outputs = Vec::with_capacity(required_outputs_reader.len() as usize);
+        for index in 0..required_outputs_reader.len() {
+            required_outputs.push(bitcoin::consensus::deserialize(
+                &required_outputs_reader.get(index)?,
+            )?);
+        }
+        let coinbase = CoinbaseTemplate {
+            version: coinbase.get_version(),
+            sequence: coinbase.get_sequence(),
+            script_sig_prefix: coinbase.get_script_sig_prefix()?.to_vec(),
+            witness: coinbase
+                .has_witness()
+                .then(|| coinbase.get_witness().map(|witness| witness.to_vec()))
+                .transpose()?,
+            block_reward_remaining: u64::try_from(coinbase.get_block_reward_remaining())
+                .map_err(|_| "coinbase block reward cannot be negative")?,
+            required_outputs,
+            lock_time: coinbase.get_lock_time(),
+        };
 
         let mut fees_req = block_template_interface.get_tx_fees_request();
         fees_req
@@ -478,22 +519,13 @@ impl BitcoinRpcClient {
             }
         }
 
-        let mut commitment_req = block_template_interface.get_coinbase_commitment_request();
-        commitment_req
-            .get()
-            .get_context()?
-            .set_thread(self.thread_client.clone());
-        let commitment_response = commitment_req.send().promise.await?;
-        let commitment_data = commitment_response.get()?.get_result()?.to_vec();
-
         Ok(BlockTemplate {
             template_interface: block_template_interface,
             components: BlockTemplateComponents {
                 header: header_data,
-                coinbase_transaction: coinbase_data,
+                coinbase,
                 fees: fees_vec,
                 coinbase_merkle_path,
-                coinbase_commitment: commitment_data,
                 block_hex: full_block_data,
             },
             processed_block_hex: None,
@@ -606,14 +638,13 @@ impl BitcoinRpcClient {
         let response = submit_req.send().promise.await?;
         let result = response.get()?;
         let success = result.get_result();
+        let reason = result.get_reason()?.to_string()?;
+        let debug = result.get_debug()?.to_string()?;
 
         Ok(SubmitBlockResult {
             success,
-            reason: if success {
-                "Block submitted successfully".to_string()
-            } else {
-                "Block submission failed".to_string()
-            },
+            reason,
+            debug,
         })
     }
 
@@ -674,16 +705,21 @@ pub struct SharedBitcoinClient {
     shutdown_sender: Option<mpsc::UnboundedSender<()>>,
     tip_shutdown_sender: Option<mpsc::UnboundedSender<()>>,
     metrics: Arc<QueueMetrics>,
+    _network: PoolNetwork,
 }
 
 impl SharedBitcoinClient {
-    pub async fn new(socket_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_with_config(socket_path, ClientConfig::default()).await
+    pub async fn new(
+        socket_path: &str,
+        network: PoolNetwork,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_config(socket_path, ClientConfig::default(), network).await
     }
 
     pub async fn new_with_config(
         socket_path: &str,
         config: ClientConfig,
+        network: PoolNetwork,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (request_sender, mut request_receiver) = mpsc::unbounded_channel::<QueuedRequest>();
         let (notification_sender, mut internal_notification_receiver) = mpsc::unbounded_channel();
@@ -751,6 +787,7 @@ impl SharedBitcoinClient {
                 }
             }
         });
+        let outer_network_ref = network;
 
         let processor_task = tokio::task::spawn_local({
             let socket_path = socket_path.to_string();
@@ -780,6 +817,8 @@ impl SharedBitcoinClient {
                     tokio::time::interval(Duration::from_secs(config.metrics_interval_secs));
 
                 loop {
+                    let inner_network_ref = network;
+
                     tokio::select! {
                         _ = shutdown_receiver.recv() => {
                             info!("Processor received shutdown signal");
@@ -807,7 +846,8 @@ impl SharedBitcoinClient {
                                 // Process all queued requests
                                 while let Some(next_request) = priority_queue.dequeue() {
                                     let processing_start = Instant::now();
-                                    Self::process_single_request(&bitcoin_client, next_request).await;
+                                    let n = inner_network_ref;
+                                    Self::process_single_request(&bitcoin_client, next_request,n).await;
                                     let total_time = enqueue_time.elapsed();
                                     let processing_time = processing_start.elapsed();
                                     let actual_queue_time = total_time.saturating_sub(processing_time);
@@ -877,10 +917,15 @@ impl SharedBitcoinClient {
             shutdown_sender: Some(shutdown_sender),
             tip_shutdown_sender: Some(tip_shutdown_sender),
             metrics,
+            _network: outer_network_ref,
         })
     }
 
-    async fn process_single_request(bitcoin_client: &BitcoinRpcClient, request: BitcoinRequest) {
+    async fn process_single_request(
+        bitcoin_client: &BitcoinRpcClient,
+        request: BitcoinRequest,
+        network: PoolNetwork,
+    ) {
         let processing_start = Instant::now();
         match request {
             BitcoinRequest::IsInitialBlockDownload { response, .. } => {
@@ -978,9 +1023,9 @@ impl SharedBitcoinClient {
                 response,
                 ..
             } => {
-                let block_hash = header.block_hash();
+                let block_hash = compute_block_hash(&header, network);
                 let version = header.version.to_consensus() as u32;
-                let timestamp = header.time.to_u32();
+                let timestamp = header.time;
                 let nonce = header.nonce;
                 match bitcoin_client
                     .submit_solution(

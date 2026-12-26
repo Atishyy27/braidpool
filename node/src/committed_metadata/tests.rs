@@ -1,12 +1,9 @@
 use super::*;
-use crate::utils::hashset_to_vec_deterministic;
 use crate::utils::test_utils::test_utility_functions::TestCommittedMetadataBuilder;
-use bitcoin::absolute::MedianTimePast;
 use bitcoin::consensus::encode::deserialize;
 use bitcoin::consensus::serialize;
 use bitcoin::BlockHash;
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -138,6 +135,17 @@ fn test_timevec_roundtrip_multiple() {
 }
 
 #[test]
+fn test_timevec_decode_rejects_sub_threshold_timestamp() {
+    // len = 1, followed by a u32 below LOCK_TIME_THRESHOLD (500_000_000):
+    // Time::from_consensus rejects this, and decode should propagate that as
+    // an error instead of unwrapping and panicking.
+    let mut bytes = serialize(&1u64);
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    let result: Result<TimeVec, _> = deserialize(&bytes);
+    assert!(result.is_err());
+}
+
+#[test]
 fn test_txidvec_roundtrip_empty() {
     let original = TxIdVec(vec![]);
     let bytes = serialize(&original);
@@ -181,7 +189,6 @@ fn test_committed_metadata_default() {
         metadata.payout_address,
         data.payout_addresses.default.as_str()
     );
-    assert_eq!(metadata.start_timestamp, MedianTimePast::MIN);
     assert_eq!(
         metadata.comm_pub_key,
         parse_public_key(&data.public_keys.default_committed)
@@ -214,9 +221,8 @@ fn test_committed_metadata_roundtrip_populated() {
 
     let parent1 = parse_block_hash(&data.block_hashes.parent1);
     let parent2 = parse_block_hash(&data.block_hashes.parent2);
-    let mut parents = HashSet::new();
-    parents.insert(parent1);
-    parents.insert(parent2);
+    let mut parents = vec![parent1, parent2];
+    parents.sort();
 
     let timestamps = TimeVec(vec![
         parse_time(data.timestamps.first),
@@ -254,10 +260,8 @@ fn test_committed_metadata_deterministic_parent_encoding() {
     // because hashset_to_vec_deterministic sorts the parents.
     let mut encodings = Vec::new();
     for _ in 0..5 {
-        let mut parents = HashSet::new();
-        parents.insert(parent1);
-        parents.insert(parent2);
-        parents.insert(parent3);
+        let mut parents = vec![parent1, parent2, parent3];
+        parents.sort();
 
         let metadata = TestCommittedMetadataBuilder::new()
             .transactions(vec![])
@@ -291,9 +295,7 @@ fn test_committed_metadata_serde_json_roundtrip() {
     let txid = parse_txid(&data.txids.genesis);
 
     let parent = parse_block_hash(&data.block_hashes.parent1);
-    let mut parents = HashSet::new();
-    parents.insert(parent);
-
+    let parents = vec![parent];
     let original = TestCommittedMetadataBuilder::new()
         .transactions(vec![txid])
         .parents(parents)
@@ -320,10 +322,12 @@ fn test_committed_metadata_consensus_field_order_decode() {
         parse_txid(&data.txids.second),
     ];
 
-    let mut parents = HashSet::new();
-    parents.insert(parse_block_hash(&data.block_hashes.parent2));
-    parents.insert(parse_block_hash(&data.block_hashes.parent1));
-    parents.insert(parse_block_hash(&data.block_hashes.parent3));
+    let mut parents = vec![
+        parse_block_hash(&data.block_hashes.parent2),
+        parse_block_hash(&data.block_hashes.parent1),
+        parse_block_hash(&data.block_hashes.parent3),
+    ];
+    parents.sort();
 
     let metadata = TestCommittedMetadataBuilder::new()
         .transactions(txids.clone())
@@ -357,7 +361,7 @@ fn test_committed_metadata_consensus_field_order_decode() {
     let decoded_miner_ip = String::consensus_decode(&mut reader).unwrap();
 
     assert_eq!(decoded_txids, TxIdVec(txids));
-    assert_eq!(decoded_parents, hashset_to_vec_deterministic(&parents));
+    assert_eq!(decoded_parents, parents);
     assert_eq!(
         decoded_parent_times,
         TimeVec(vec![
@@ -387,10 +391,8 @@ fn test_committed_metadata_consensus_parents_are_canonical() {
     let parent2 = parse_block_hash(&data.block_hashes.parent2);
     let parent3 = parse_block_hash(&data.block_hashes.parent3);
 
-    let mut parents = HashSet::new();
-    parents.insert(parent3);
-    parents.insert(parent1);
-    parents.insert(parent2);
+    let mut parents = vec![parent3, parent1, parent2];
+    parents.sort();
 
     let metadata = TestCommittedMetadataBuilder::new()
         .transactions(vec![])
@@ -409,7 +411,7 @@ fn test_committed_metadata_consensus_parents_are_canonical() {
     let _ = TxIdVec::consensus_decode(&mut reader).unwrap();
     let decoded_parents = Vec::<BeadHash>::consensus_decode(&mut reader).unwrap();
 
-    assert_eq!(decoded_parents, hashset_to_vec_deterministic(&parents));
+    assert_eq!(decoded_parents, parents);
 }
 
 #[test]
@@ -419,8 +421,7 @@ fn test_committed_metadata_consensus_txid_order_is_significant() {
     let txid_a = parse_txid(&data.txids.genesis);
     let txid_b = parse_txid(&data.txids.second);
 
-    let mut parents = HashSet::new();
-    parents.insert(parse_block_hash(&data.block_hashes.parent1));
+    let parents = vec![parse_block_hash(&data.block_hashes.parent1)];
 
     let metadata_ab = TestCommittedMetadataBuilder::new()
         .transactions(vec![txid_a, txid_b])
@@ -447,4 +448,59 @@ fn test_committed_metadata_consensus_txid_order_is_significant() {
         .build();
 
     assert_ne!(serialize(&metadata_ab), serialize(&metadata_ba));
+}
+
+/// `payout_address` and `miner_ip` are peer-supplied `String`s, and a `String`
+/// decodes up to `MAX_VEC_SIZE`, so before these bounds a single bead could
+/// carry megabytes in two fields that hold an address and an IP.
+#[test]
+fn decoding_an_over_long_payout_address_fails() {
+    let mut metadata = CommittedMetadata::default();
+    metadata.payout_address = "a".repeat(MAX_PAYOUT_ADDRESS_LEN + 1);
+
+    let err = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect_err("an over-long payout address must not decode");
+    assert!(
+        format!("{err:?}").contains("payout_address is longer"),
+        "refused for the wrong reason: {err:?}"
+    );
+}
+
+#[test]
+fn decoding_an_over_long_miner_ip_fails() {
+    let mut metadata = CommittedMetadata::default();
+    metadata.miner_ip = "b".repeat(MAX_MINER_IP_LEN + 1);
+
+    let err = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect_err("an over-long miner ip must not decode");
+    assert!(
+        format!("{err:?}").contains("miner_ip is longer"),
+        "refused for the wrong reason: {err:?}"
+    );
+}
+
+/// The bounds must admit every real value. A bech32 address at BIP173's limit
+/// and a bracketed IPv6 literal with a port both have to decode.
+#[test]
+fn decoding_values_at_the_length_bound_succeeds() {
+    let mut metadata = CommittedMetadata::default();
+    metadata.payout_address = "b".repeat(MAX_PAYOUT_ADDRESS_LEN);
+    metadata.miner_ip = "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:48332".to_string();
+    assert!(metadata.miner_ip.len() <= MAX_MINER_IP_LEN);
+
+    let back = deserialize::<CommittedMetadata>(&serialize(&metadata))
+        .expect("values at the bound must decode");
+    assert_eq!(back.payout_address.len(), MAX_PAYOUT_ADDRESS_LEN);
+    assert_eq!(back.miner_ip, metadata.miner_ip);
+}
+
+#[test]
+fn an_oversized_length_prefix_is_refused_before_reading() {
+    let prefix = serialize(&VarInt((MAX_PAYOUT_ADDRESS_LEN + 1) as u64));
+    let err = decode_bounded_string(&mut prefix.as_slice(), MAX_PAYOUT_ADDRESS_LEN, "too long")
+        .expect_err("a prefix above the bound must be refused");
+    assert!(
+        matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+        "expected the bound error, not running out of input: {err:?}"
+    );
 }

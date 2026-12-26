@@ -63,7 +63,7 @@ macro_rules! braidpool_protocol {
         }
 
         impl bitcoin::consensus::encode::Decodable for $name {
-            fn consensus_decode<R: bitcoin::io::BufRead + ?Sized>(r: &mut R) -> core::result::Result<Self, bitcoin::consensus::Error> {
+            fn consensus_decode<R: bitcoin::io::Read + ?Sized>(r: &mut R) -> core::result::Result<Self, bitcoin::consensus::encode::Error> {
                 let discriminant = u8::consensus_decode(r)?;
                 braidpool_protocol!(@decode discriminant, r, $name, $($variants)*)
             }
@@ -178,7 +178,7 @@ macro_rules! braidpool_protocol {
         }
     };
     (@decode_match $discrim:ident, $r:ident, $name:ident, $($rest:tt)*) => {
-        Err(bitcoin::consensus::Error::from(bitcoin::io::Error::new(
+        Err(bitcoin::consensus::encode::Error::from(bitcoin::io::Error::new(
             bitcoin::io::ErrorKind::InvalidData,
             concat!("Invalid message id for ", stringify!($name)),
         )))
@@ -221,7 +221,7 @@ macro_rules! impl_consensus_encoding {
 
         impl bitcoin::consensus::encode::Decodable for $thing {
             #[inline]
-            fn consensus_decode_from_finite_reader<R: bitcoin::io::BufRead + ?Sized>(
+            fn consensus_decode_from_finite_reader<R: bitcoin::io::Read + ?Sized>(
                 r: &mut R,
             ) -> core::result::Result<$thing, bitcoin::consensus::encode::Error> {
                 Ok($thing {
@@ -230,7 +230,7 @@ macro_rules! impl_consensus_encoding {
             }
 
             #[inline]
-            fn consensus_decode<R: bitcoin::io::BufRead + ?Sized>(
+            fn consensus_decode<R: bitcoin::io::Read + ?Sized>(
                 r: &mut R,
             ) -> core::result::Result<$thing, bitcoin::consensus::encode::Error> {
                 use bitcoin::io::Read;
@@ -252,14 +252,14 @@ macro_rules! impl_consensus_encoding {
 /// - `From<Vec<T>>` and `From<Wrapper>` for conversions
 /// - `Encodable` and `Decodable` with OOM protection
 ///
-/// **Syntax:** `impl_vec_wrapper!(WrapperName, ElementType);`
+/// **Syntax:** `impl_vec_wrapper!(WrapperName, ElementType, MAX_ELEMENTS);`
 ///
 /// **Example:**
 /// ```text
 /// #[derive(Clone, Debug, PartialEq)]
 /// pub struct Transactions(pub Vec<Transaction>);
 ///
-/// impl_vec_wrapper!(Transactions, Transaction);
+/// impl_vec_wrapper!(Transactions, Transaction, 4096);
 ///
 /// // Now you can use:
 /// let txs: Transactions = vec![tx1, tx2].into();
@@ -270,7 +270,7 @@ macro_rules! impl_consensus_encoding {
 /// Based on rust-bitcoin's orphan rule workaround pattern:
 /// <https://github.com/rust-bitcoin/rust-bitcoin/blob/master/p2p/src/consensus.rs>
 macro_rules! impl_vec_wrapper {
-    ($wrapper: ident, $type: ty) => {
+    ($wrapper: ident, $type: ty, $max_len: expr) => {
         impl std::ops::Deref for $wrapper {
             type Target = Vec<$type>;
 
@@ -306,9 +306,9 @@ macro_rules! impl_vec_wrapper {
                 &self,
                 w: &mut W,
             ) -> core::result::Result<usize, bitcoin::io::Error> {
-                use bitcoin::consensus::WriteExt;
+                use bitcoin::consensus::encode::{VarInt};
                 let mut len = 0;
-                len += w.emit_compact_size(self.0.len())?;
+                 len += VarInt(self.0.len() as u64).consensus_encode(w)?;
                 for c in self.0.iter() {
                     len += c.consensus_encode(w)?;
                 }
@@ -318,11 +318,21 @@ macro_rules! impl_vec_wrapper {
 
         impl bitcoin::consensus::encode::Decodable for $wrapper {
             #[inline]
-            fn consensus_decode_from_finite_reader<R: bitcoin::io::BufRead + ?Sized>(
+            fn consensus_decode_from_finite_reader<R: bitcoin::io::Read + ?Sized>(
                 r: &mut R,
             ) -> core::result::Result<$wrapper, bitcoin::consensus::encode::Error> {
-                use bitcoin::consensus::ReadExt;
-                let len = r.read_compact_size()?;
+                use bitcoin::consensus::encode::{VarInt};
+                let len = VarInt::consensus_decode(r)?.0 as usize;
+                // The length is whatever the sender put on the wire, and the loop below
+                // reads that many elements. A byte cap on the whole message does not bound
+                // it: small elements let a sender ask for millions while staying inside the
+                // byte cap. So refuse a count this message type cannot legitimately carry
+                // before reading any of it.
+                if len > $max_len {
+                    return Err(bitcoin::consensus::encode::Error::ParseFailed(
+                        concat!(stringify!($wrapper), " length exceeds the protocol maximum"),
+                    ));
+                }
                 // Limit the initial vec allocation to at most 8,000 bytes, which is
                 // sufficient for most use cases. We don't allocate more space upfront
                 // than this, since `len` is an untrusted allocation capacity. If the
@@ -337,7 +347,7 @@ macro_rules! impl_vec_wrapper {
                 Ok($wrapper(ret))
             }
 
-            fn consensus_decode<R: bitcoin::io::BufRead + ?Sized>(
+            fn consensus_decode<R: bitcoin::io::Read + ?Sized>(
                 r: &mut R,
             ) -> core::result::Result<$wrapper, bitcoin::consensus::encode::Error> {
                 Self::consensus_decode_from_finite_reader(r)
